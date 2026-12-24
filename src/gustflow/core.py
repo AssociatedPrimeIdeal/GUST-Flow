@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from .cuda_backend import fused_phase_l1
-from .local_renderer import LocalGaussianRenderer
+from .local_renderer import LocalGaussianRenderer, FusedRenderer, fit_stream, PositiveProduct
 
 
 @contextmanager
@@ -105,14 +105,14 @@ class GaussianSplat(nn.Module):
         return scales.clamp_max(1.0) if capped else scales
 
     @torch.no_grad()
-    def configure(self):
+    def configure(self, temporal_lambda=10.):
         initial_scales = self.spatial_scales(capped=False)
         self.spatial_scale_offset = initial_scales.new_tensor(.005)
         self.log_scales.copy_(torch.log(torch.expm1(initial_scales - self.spatial_scale_offset)))
         with full_precision_matmul():
             identity = torch.eye(self.frames, device=self.coeff.device, dtype=self.coeff.dtype)
             laplacian = 2 * identity - torch.roll(identity, 1, 0) - torch.roll(identity, -1, 0)
-            transform = torch.linalg.solve(identity + 10.0 * laplacian, identity)
+            transform = torch.linalg.solve(identity + temporal_lambda * laplacian, identity)
             latent = torch.linalg.solve(transform, self.coeff.permute(1, 0, 2).reshape(self.frames, -1))
             self.coeff.copy_(latent.reshape(self.frames, 1, -1).permute(1, 0, 2))
             self.temporal_transform = transform
@@ -125,7 +125,9 @@ class GaussianSplat(nn.Module):
     def temporal_amplitudes(self):
         with full_precision_matmul():
             amplitude = torch.einsum("ts,ksn->ktn", self.temporal_transform, self.coeff)
-        ratio = self.coefficient_volume_reference / self.spatial_scales().prod(-1)
+        scales = self.spatial_scales()
+        volume = PositiveProduct.apply(scales)
+        ratio = self.coefficient_volume_reference / volume
         return amplitude * ratio.pow(1.0)
 
     def temporal_weights(self):
@@ -133,11 +135,14 @@ class GaussianSplat(nn.Module):
             velocity = torch.einsum("ckn,ktn->ctn", self.velocity_directions(), self.temporal_amplitudes())
             return velocity * self.velocity_phase_scale[:, None, None]
 
-    def forward(self):
+    def render_inputs(self):
         centers = torch.tanh(self.center_raw)
         scales = self.spatial_scales()
         rotation = _axis_angle_to_matrix(self.rotation_raw)
-        weights = self.temporal_weights()
+        return centers, scales, rotation, self.temporal_weights().contiguous()
+
+    def forward(self):
+        centers, scales, rotation, weights = self.render_inputs()
         packed = torch.cat((weights.reshape(1, -1, self.num_primitives),
                             weights.new_ones(1, 1, self.num_primitives)), dim=1)
         rendered = self.local_renderer(centers, scales, rotation, packed)[0]
@@ -153,9 +158,35 @@ class GUSTResult:
     history: dict
 
 
+@torch.no_grad()
+def _adam_step(params, first, second, step, lr):
+    """Adam with fixed betas and epsilon, in PyTorch foreach operation order."""
+    gradients = [p.grad for p in params]
+    torch._foreach_lerp_(first, gradients, 1. - .9)
+    torch._foreach_mul_(second, .999)
+    torch._foreach_addcmul_(second, gradients, gradients, 1. - .999)
+    denom = torch._foreach_sqrt(second)
+    torch._foreach_div_(denom, [(1. - .999 ** step) ** .5] * len(params))
+    torch._foreach_add_(denom, 1e-8)
+    torch._foreach_addcdiv_(params, first, denom, [-lr / (1. - .9 ** step)] * len(params))
+
+
 class GUSTFlow:
+    """Fit using fused CUDA rendering automatically for supported inputs.
+
+    Use pcmra_inputs to compute weights and center confidence together, or
+    supply existing arrays directly to fit. The standard CUDA renderer handles
+    input shapes and devices that cannot use the fused kernels.
+    """
+
     def __init__(self, venc=50.0, voxel_spacing=(1., 1., 1.), num_primitives=8192,
-                 num_iter=1000, lr=.03, device="cuda", seed=314159):
+                 num_iter=1000, lr=.03, device="cuda", seed=314159, *,
+                 temporal_lambda=10., init_sigma=.06):
+        self.temporal_lambda, self.init_sigma = float(temporal_lambda), float(init_sigma)
+        if not math.isfinite(self.temporal_lambda) or self.temporal_lambda < 0:
+            raise ValueError("temporal_lambda must be finite and nonnegative")
+        if not math.isfinite(self.init_sigma) or self.init_sigma <= 0:
+            raise ValueError("init_sigma must be finite and positive")
         self.venc = torch.as_tensor(venc, dtype=torch.float32, device="cpu").flatten()
         if self.venc.numel() == 1:
             self.venc = self.venc.repeat(3)
@@ -169,10 +200,32 @@ class GUSTFlow:
         if self.num_primitives <= 0 or self.num_iter <= 0 or not math.isfinite(self.lr) or self.lr <= 0:
             raise ValueError("num_primitives, num_iter and lr must be positive")
 
+    @staticmethod
+    def pcmra_inputs(wrapped_phase, magnitude):
+        """Return a loss weight and spatial center confidence from one full-FOV PCMRA.
+
+        NumPy inputs have shape [3, time, FE, PE, SPE] and [time, FE, PE, SPE].
+        Pass the weight directly to fit, which normalizes it on the GPU.
+        """
+        phase = np.asarray(wrapped_phase, dtype=np.float32)
+        magnitude = np.asarray(magnitude, dtype=np.float32)
+        if phase.ndim != 5 or phase.shape[0] != 3 or magnitude.shape != phase.shape[1:]:
+            raise ValueError("Expected three phase channels and matching time-resolved magnitude")
+        pcmra = magnitude * np.sqrt(np.sum(phase * phase, axis=0))
+        maximum = pcmra.max()
+        if maximum > 0:
+            pcmra /= maximum
+        confidence = pcmra.std(axis=0)
+        return (confidence * pcmra)[None], confidence
+
     def fit(self, wrapped_phase, weightmask, *, center_confidence, gt_velocity=None,
             segmask=None, eval_every=0, callback=None):
         if self.device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("GUSTFlow requires a CUDA device")
+        with fit_stream(self.device):
+            return self._fit(wrapped_phase, weightmask, center_confidence, gt_velocity, segmask, eval_every, callback)
+
+    def _fit(self, wrapped_phase, weightmask, center_confidence, gt_velocity, segmask, eval_every, callback):
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
         random.seed(self.seed)
@@ -207,44 +260,65 @@ class GUSTFlow:
 
         ratio = tuple(max(self.voxel_spacing) / s for s in self.voxel_spacing)
         tv_weights = (1.0, *ratio)
-        init_sigma = tuple(.06 * r for r in ratio)
+        init_sigma = tuple(self.init_sigma * r for r in ratio)
         initial_centers = _sample_centers(confidence, self.num_primitives)
         model = GaussianSplat(wrapped.shape[-3:], wrapped.shape[1], initial_centers,
                               init_sigma, self.venc).to(self.device)
-        model.configure()
+        model.configure(self.temporal_lambda)
+        renderer = None
+        if FusedRenderer.supports(model):
+            renderer = FusedRenderer(model, wrapped, weight, normalizer, tv_weights)
+            # Retain only the tiled copies between evaluations.
+            del wrapped, weight
 
-        def objective(phase):
-            return fused_phase_l1(phase, wrapped, weight, tv_weights) / normalizer
-
-        model.zero_grad(set_to_none=True)
-        objective(model()).backward()
-        model.zero_grad(set_to_none=True)
-        torch.cuda.synchronize(self.device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=self.lr)
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer,
-            lr_lambda=lambda step: .05 + .95 * .5 * (1.0 + math.cos(math.pi * step / self.num_iter)))
+        params = list(model.parameters())
+        first = [torch.zeros_like(p) for p in params]
+        second = [torch.zeros_like(p) for p in params]
         history = dict(eval_iterations=[], eval_loss=[], nrmse=[], nonfinite_steps=[],
                        kernel_snapshots=[], initial_centers=initial_centers.detach().cpu())
+        all_finite = torch.ones((), device=self.device, dtype=torch.bool)
+        steps = 0
+        torch.cuda.synchronize(self.device)
         started = time.perf_counter()
         for iteration in range(1, self.num_iter + 1):
-            optimizer.zero_grad(set_to_none=True)
-            loss = objective(model())
-            loss.backward()
-            gradient_norm = torch.nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])
-            if bool((torch.isfinite(loss.detach()) & torch.isfinite(gradient_norm.detach())).item()):
-                optimizer.step()
+            model.zero_grad(set_to_none=True)
+            if renderer is None:
+                loss = fused_phase_l1(model(), wrapped, weight, tv_weights) / normalizer
+                loss.backward()
             else:
+                renderer.backward()
+            norm = torch.nn.utils.get_total_norm([p.grad for p in params])
+            if renderer is not None:
+                all_finite.logical_and_(norm.isfinite())
+                update = True
+            else:
+                update = (norm.isfinite() & loss.detach().isfinite()).item()
+            if not update:
                 history["nonfinite_steps"].append(iteration)
-                for parameter in model.parameters():
-                    if parameter.grad is not None:
-                        parameter.grad.zero_()
-            scheduler.step()
-            if (eval_every > 0 and iteration % eval_every == 0) or iteration == self.num_iter:
+            else:
+                steps += 1
+                lr = self.lr * (.05 + .95 * .5 * (1. + math.cos(math.pi * (iteration - 1) / self.num_iter)))
+                _adam_step(params, first, second, steps, lr)
+
+            evaluate = iteration == self.num_iter or (eval_every > 0 and iteration % eval_every == 0)
+            if (evaluate or iteration % 100 == 0) and not all_finite.item():
+                raise FloatingPointError("Nonfinite gradient in GUST-Flow fit.")
+            if evaluate:
                 with torch.no_grad():
-                    phase = model()
+                    if renderer is None:
+                        phase = model()
+                    else:
+                        phase = renderer.phase()
+                        wrapped = renderer.unpack(renderer.x)
+                        weight = renderer.unpack(renderer.w)
+                        if iteration == self.num_iter:
+                            renderer = None
                     recovered = (phase + wrap_phase(wrapped - phase)) / math.pi * venc
                     history["eval_iterations"].append(iteration)
-                    history["eval_loss"].append(float(objective(phase).item()))
+                    objective = fused_phase_l1(phase, wrapped, weight, tv_weights) / normalizer
+                    history["eval_loss"].append(float(objective.item()))
+                    if renderer is not None:
+                        del wrapped, weight
                     if reference is not None:
                         history["nrmse"].append((iteration, _nrmse(recovered, reference, mask)))
                     if callback is not None:
@@ -256,7 +330,7 @@ class GUSTFlow:
         torch.cuda.synchronize(self.device)
         history["time_ms"] = [(time.perf_counter() - started) * 1e3 / self.num_iter] * self.num_iter
         history["iterations_completed"] = self.num_iter
-        history["optimizer_steps_completed"] = self.num_iter - len(history["nonfinite_steps"])
+        history["optimizer_steps_completed"] = steps
         if reference is not None:
             history["returned_nrmse"] = history["nrmse"][-1][1]
         return GUSTResult(recovered, phase, model, history)
